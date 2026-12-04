@@ -69,7 +69,7 @@ Email ............ <a href="mailto:jasraj2626@gmail.com">jasraj2626@gmail.com</a
   <br/>
   <img alt="Contribution streak" src="./profile/streak.svg"/>
   <br/>
-  <sub><em>Generated once a day by <a href="./.github/workflows/readme-cards.yml">a GitHub Action</a> and committed to this repo. Nothing is fetched when you load this page, and nothing can rate limit it.</em></sub>
+  <sub><em>Refreshed every 6 hours by <a href="./.github/workflows/readme-cards.yml">a GitHub Action</a> and committed to this repo. Nothing is fetched when you load this page, and nothing can rate limit it.</em></sub>
 </div>
 
 ---
