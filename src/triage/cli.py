@@ -21,7 +21,7 @@ from .models import (
     EmailMessage,
     TriageDigest,
 )
-from .slack import format_digest_messages, get_run_period, post_to_slack
+from .slack import format_digest_messages, format_digest_payloads, get_run_period, post_to_slack
 from .state import TriageState
 
 
@@ -199,7 +199,8 @@ def run_triage(
         title_override=title_override,
     )
 
-    slack_messages = format_digest_messages(digest)
+    slack_payloads = format_digest_payloads(digest)
+    slack_messages = [p["text"] for p in slack_payloads]
     print(
         f"[triage] summary actionable={sum(1 for i in classified_items if i.tag == ClassificationTag.ACTIONABLE)} "
         f"opportunity={sum(1 for i in classified_items if i.tag == ClassificationTag.GOOD_OPPORTUNITY)} "
@@ -213,7 +214,7 @@ def run_triage(
             print(f"\n[Chunk {idx}/{len(slack_messages)}]\n{chunk}")
     else:
         webhook_url = os.environ.get("SLACK_WEBHOOK_URL", "").strip()
-        post_to_slack(webhook_url, slack_messages)
+        post_to_slack(webhook_url, slack_payloads)
         if save_state:
             state.save(resolved_state_path)
 

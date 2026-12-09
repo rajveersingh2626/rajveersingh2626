@@ -17,7 +17,7 @@ from src.triage.models import (
     TriageDigest,
 )
 from src.triage.sanitizer import sanitize_body
-from src.triage.slack import format_digest_messages
+from src.triage.slack import format_digest_messages, format_digest_payloads
 from src.triage.state import TriageState
 
 
@@ -201,6 +201,14 @@ def test_slack_formatting_and_chunking() -> None:
     assert "<!channel>" not in inject_text
     assert "&lt;!channel&gt; &amp; team" in inject_text
     assert "&lt;!here&gt;" in inject_text
+
+    # Verify Block Kit payload structure and sender display-name cleaning
+    payloads = format_digest_payloads(digest, max_chars=3500)
+    assert len(payloads) == 1
+    assert payloads[0]["blocks"][0]["type"] == "header"
+    assert any(b["type"] == "divider" for b in payloads[0]["blocks"])
+    assert len(payloads[0]["blocks"]) <= 50
+    assert "alice@example.com" not in payloads[0]["text"]
 
 
 def test_dry_run_end_to_end(tmp_path: Path, capsys) -> None:
