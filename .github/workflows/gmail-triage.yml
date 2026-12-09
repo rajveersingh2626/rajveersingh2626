@@ -1,0 +1,62 @@
+name: Dual-Gmail Triage Digest
+
+on:
+  schedule:
+    # 08:30, 13:30, 18:30 IST (UTC+05:30)
+    - cron: "0 3 * * *"
+    - cron: "0 8 * * *"
+    - cron: "0 13 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run against sample fixtures without posting to Slack"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gmail-triage
+  cancel-in-progress: false
+
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Restore triage deduplication state
+        uses: actions/cache@v4
+        with:
+          path: state/triage_state.json
+          key: gmail-triage-state-${{ github.run_id }}
+          restore-keys: |
+            gmail-triage-state-
+
+      - name: Run dual-Gmail triage
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          GMAIL_ACCOUNT_1: ${{ vars.GMAIL_ACCOUNT_1 || 'jasraj2626@gmail.com' }}
+          GMAIL_APP_PASSWORD_1: ${{ secrets.GMAIL_APP_PASSWORD_1 }}
+          GMAIL_ACCOUNT_2: ${{ vars.GMAIL_ACCOUNT_2 || 'rajveer.marwah26@gmail.com' }}
+          GMAIL_APP_PASSWORD_2: ${{ secrets.GMAIL_APP_PASSWORD_2 }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-2.5-flash' }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          TIMEZONE: ${{ vars.TIMEZONE || 'Asia/Kolkata' }}
+          VIP_CRITERIA: ${{ vars.VIP_CRITERIA || '' }}
+          TRIAGE_STATE_PATH: state/triage_state.json
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            python -m src.triage --dry-run
+          else
+            python -m src.triage
+          fi
