@@ -14,11 +14,18 @@ Add these in **Settings → Secrets and variables → Actions → Secrets**:
 | Secret | Description |
 | :--- | :--- |
 | `GMAIL_APP_PASSWORD_1` | 16-char Google App Password for `jasraj2626@gmail.com` |
-| `GMAIL_APP_PASSWORD_2` | 16-char Google App Password for `rajveer.marwah26@gmail.com` |
+| `GMAIL_OAUTH_CLIENT_ID_2` | Google OAuth2 Client ID for `rajveer.marwah26@gmail.com` (or use `GMAIL_APP_PASSWORD_2`) |
+| `GMAIL_OAUTH_CLIENT_SECRET_2` | Google OAuth2 Client Secret for `rajveer.marwah26@gmail.com` |
+| `GMAIL_OAUTH_REFRESH_TOKEN_2` | Google OAuth2 Refresh Token (`https://www.googleapis.com/auth/gmail.readonly` scope) |
 | `GEMINI_API_KEY` | Google AI Studio / Gemini API key |
 | `SLACK_WEBHOOK_URL` | Slack Incoming Webhook URL for your target digest channel |
 
-> **Creating Gmail App Passwords:** Enable 2-Step Verification on each Google account, then go to **Google Account → Security → App passwords** and generate a password for "Mail".
+> **Creating Gmail App Passwords:** Enable 2-Step Verification on the Google account, then go to **Google Account → Security → App passwords** and generate a password for "Mail".
+>
+> **Getting a `gmail.readonly` OAuth2 Refresh Token (for Account 2):**
+> 1. In Google Cloud Console, enable the **Gmail API** and create an **OAuth Client ID** (Web application, redirect URI `https://developers.google.com/oauthplayground`).
+> 2. Open [OAuth 2.0 Playground](https://developers.google.com/oauthplayground), click the gear icon → check **Use your own OAuth credentials**, and enter your Client ID & Client Secret.
+> 3. Select scope `https://www.googleapis.com/auth/gmail.readonly`, authorize `rajveer.marwah26@gmail.com`, and exchange the authorization code for a **Refresh Token**.
 
 ## 2. Optional Variables (GitHub Variables or `.env`)
 | Variable | Default | Description |

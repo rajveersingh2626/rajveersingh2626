@@ -18,11 +18,18 @@ class ClassificationTag(str, Enum):
 
 @dataclass(frozen=True)
 class AccountConfig:
-    """Configuration for a single Gmail IMAP account."""
+    """Configuration for a single Gmail account (IMAP App Password or OAuth2)."""
 
     label: str
     email: str
-    app_password: str
+    app_password: str = ""
+    oauth_client_id: str = ""
+    oauth_client_secret: str = ""
+    oauth_refresh_token: str = ""
+
+    @property
+    def uses_oauth(self) -> bool:
+        return bool(self.oauth_client_id and self.oauth_client_secret and self.oauth_refresh_token)
 
 
 @dataclass(frozen=True)

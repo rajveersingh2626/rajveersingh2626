@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .classifier import EmailClassifier, GeminiClassifier, HeuristicClassifier
 from .fixtures import build_dry_run_fixture_results
+from .gmail_api import fetch_gmail_api_messages
 from .gmail_imap import fetch_account_messages
 from .models import (
     AccountConfig,
@@ -37,11 +38,17 @@ def _load_accounts_from_env() -> list[AccountConfig]:
             label="jasraj2626",
             email=os.environ.get("GMAIL_ACCOUNT_1", "jasraj2626@gmail.com").strip(),
             app_password=os.environ.get("GMAIL_APP_PASSWORD_1", "").strip(),
+            oauth_client_id=os.environ.get("GMAIL_OAUTH_CLIENT_ID_1", "").strip(),
+            oauth_client_secret=os.environ.get("GMAIL_OAUTH_CLIENT_SECRET_1", "").strip(),
+            oauth_refresh_token=os.environ.get("GMAIL_OAUTH_REFRESH_TOKEN_1", "").strip(),
         ),
         AccountConfig(
             label="rajveer.marwah26",
             email=os.environ.get("GMAIL_ACCOUNT_2", "rajveer.marwah26@gmail.com").strip(),
             app_password=os.environ.get("GMAIL_APP_PASSWORD_2", "").strip(),
+            oauth_client_id=os.environ.get("GMAIL_OAUTH_CLIENT_ID_2", "").strip(),
+            oauth_client_secret=os.environ.get("GMAIL_OAUTH_CLIENT_SECRET_2", "").strip(),
+            oauth_refresh_token=os.environ.get("GMAIL_OAUTH_REFRESH_TOKEN_2", "").strip(),
         ),
     ]
 
@@ -95,14 +102,17 @@ def run_triage(
         fetch_results = fetch_results_override
     else:
         accounts = _load_accounts_from_env()
-        fetch_results = [
-            fetch_account_messages(
-                acct,
-                since=state.get_checkpoint(acct.label, fallback_hours=lookback_hours),
-                max_body_chars=max_body_chars,
-            )
-            for acct in accounts
-        ]
+        fetch_results = []
+        for acct in accounts:
+            since = state.get_checkpoint(acct.label, fallback_hours=lookback_hours)
+            if acct.uses_oauth:
+                fetch_results.append(
+                    fetch_gmail_api_messages(acct, since=since, max_body_chars=max_body_chars)
+                )
+            else:
+                fetch_results.append(
+                    fetch_account_messages(acct, since=since, max_body_chars=max_body_chars)
+                )
 
     classifier = classifier_override or _build_classifier(dry_run=dry_run)
 

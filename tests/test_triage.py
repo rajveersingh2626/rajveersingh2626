@@ -224,3 +224,71 @@ def test_boundary_neutralization() -> None:
     safe = _neutralize_boundaries(malicious)
     assert "</untrusted_email>" not in safe.lower()
     assert "<untrusted_email>" not in safe.lower()
+
+
+def test_gmail_api_oauth_fetch_and_error_handling() -> None:
+    import base64
+    import json
+    import urllib.error
+    from src.triage.gmail_api import fetch_gmail_api_messages
+
+    body_b64 = base64.urlsafe_b64encode(b"Hi Rajveer, let's partner on a talk.").decode("ascii")
+    internal_ms = str(int(datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc).timestamp() * 1000))
+
+    responses = [
+        {"access_token": "tok-123"},
+        {"messages": [{"id": "gmsg-1"}]},
+        {
+            "id": "gmsg-1",
+            "threadId": "gthr-9",
+            "internalDate": internal_ms,
+            "labelIds": ["INBOX", "UNREAD"],
+            "payload": {
+                "mimeType": "text/plain",
+                "headers": [
+                    {"name": "From", "value": "Sam <sam@partner.org>"},
+                    {"name": "Subject", "value": "Speaking Opportunity"},
+                    {"name": "Message-ID", "value": "<gmsg-1@mail.gmail.com>"},
+                ],
+                "body": {"data": body_b64},
+            },
+        },
+    ]
+
+    class _FakeResp:
+        def __init__(self, payload: dict) -> None:
+            self._raw = json.dumps(payload).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._raw
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+    acct = AccountConfig(
+        label="rajveer.marwah26",
+        email="rajveer.marwah26@gmail.com",
+        oauth_client_id="cid",
+        oauth_client_secret="csec",
+        oauth_refresh_token="rtok",
+    )
+
+    with patch("src.triage.gmail_api.urllib.request.urlopen", side_effect=[_FakeResp(r) for r in responses]):
+        res = fetch_gmail_api_messages(acct, since=datetime(2026, 12, 9, 0, 0, tzinfo=timezone.utc))
+
+    assert res.error is None
+    assert len(res.messages) == 1
+    assert res.messages[0].thread_id == "gthr-9"
+    assert res.messages[0].is_unread is True
+    assert "let's partner on a talk" in res.messages[0].body_text
+
+    with patch(
+        "src.triage.gmail_api.urllib.request.urlopen",
+        side_effect=urllib.error.URLError("invalid_grant csec"),
+    ):
+        err_res = fetch_gmail_api_messages(acct, since=datetime.now(timezone.utc))
+    assert err_res.error is not None
+    assert "csec" not in err_res.error

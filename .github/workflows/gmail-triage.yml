@@ -46,8 +46,14 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
           GMAIL_ACCOUNT_1: ${{ vars.GMAIL_ACCOUNT_1 || 'jasraj2626@gmail.com' }}
           GMAIL_APP_PASSWORD_1: ${{ secrets.GMAIL_APP_PASSWORD_1 }}
+          GMAIL_OAUTH_CLIENT_ID_1: ${{ secrets.GMAIL_OAUTH_CLIENT_ID_1 }}
+          GMAIL_OAUTH_CLIENT_SECRET_1: ${{ secrets.GMAIL_OAUTH_CLIENT_SECRET_1 }}
+          GMAIL_OAUTH_REFRESH_TOKEN_1: ${{ secrets.GMAIL_OAUTH_REFRESH_TOKEN_1 }}
           GMAIL_ACCOUNT_2: ${{ vars.GMAIL_ACCOUNT_2 || 'rajveer.marwah26@gmail.com' }}
           GMAIL_APP_PASSWORD_2: ${{ secrets.GMAIL_APP_PASSWORD_2 }}
+          GMAIL_OAUTH_CLIENT_ID_2: ${{ secrets.GMAIL_OAUTH_CLIENT_ID_2 }}
+          GMAIL_OAUTH_CLIENT_SECRET_2: ${{ secrets.GMAIL_OAUTH_CLIENT_SECRET_2 }}
+          GMAIL_OAUTH_REFRESH_TOKEN_2: ${{ secrets.GMAIL_OAUTH_REFRESH_TOKEN_2 }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-2.5-flash' }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
