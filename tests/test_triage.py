@@ -171,7 +171,9 @@ def test_slack_formatting_and_chunking() -> None:
     assert len(chunks) == 1
     text = chunks[0]
     assert "Inbox Digest — 2026-12-09 (Morning Run)" in text
-    assert "Account Fetch Error (`[rajveer.marwah26]`)" in text
+    assert "Account Fetch Error ([rajveer.marwah26])" in text
+    assert "*" not in text
+    assert "`" not in text
     assert "Actionable (Immediate)" in text
     assert "Good Opportunities" in text
     assert "Optional / FYI" in text
@@ -207,6 +209,12 @@ def test_slack_formatting_and_chunking() -> None:
     assert len(payloads) == 1
     assert payloads[0]["blocks"][0]["type"] == "header"
     assert any(b["type"] == "divider" for b in payloads[0]["blocks"])
+    assert any(b["type"] == "rich_text" for b in payloads[0]["blocks"])
+    assert any(
+        b["type"] == "rich_text"
+        for att in payloads[0].get("attachments", [])
+        for b in att.get("blocks", [])
+    )
     assert len(payloads[0]["blocks"]) <= 50
     assert "alice@example.com" not in payloads[0]["text"]
 

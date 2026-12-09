@@ -1,29 +1,32 @@
-"""Slack digest formatting (Block Kit + colored attachment cards) and Webhook delivery."""
-
 from __future__ import annotations
 
-import json
+import logging
 import re
-import urllib.error
-import urllib.request
 from typing import Any
+
+import requests
 
 from .models import ClassificationTag, ClassifiedEmail, TriageDigest
 
+logger = logging.getLogger(__name__)
+
 SLACK_CHUNK_LIMIT = 3500
-SLACK_MAX_BLOCKS = 48  # Leave headroom below Slack's 50-block hard limit
+SLACK_MAX_BLOCKS = 48
 SLACK_SECTION_TEXT_LIMIT = 2800
 
-COLOR_ACTIONABLE = "#E01E5A"   # Crimson red left bar
-COLOR_OPPORTUNITY = "#2EB67D"  # Emerald green left bar
-COLOR_OPTIONAL = "#94A3B8"     # Muted slate gray left bar
-COLOR_FILTERED = "#CBD5E1"     # Light gray left bar
+# Accent colors for Slack attachment left-border strips
+COLOR_ACTIONABLE = "#E01E5A"
+COLOR_OPPORTUNITY = "#2EB67D"
+COLOR_OPTIONAL = "#94A3B8"
+COLOR_FILTERED = "#CBD5E1"
+COLOR_ERROR = "#D97706"
 
-_EMAIL_ADDR_RE = re.compile(r"^(?P<name>.*?)<(?P<addr>[^<>]+)>\s*$")
+_EMAIL_ANGLE_RE = re.compile(r"\s*<[^>]+>\s*$")
+_MARKDOWN_DECORATION_RE = re.compile(r"[*_`]+")
 
 
 def get_run_period(hour: int) -> str:
-    """Map local hour to Morning, Midday, or Evening run label."""
+    """Map local hour (0-23) to Morning, Midday, or Evening."""
     if hour < 12:
         return "Morning"
     if hour < 17:
@@ -32,325 +35,397 @@ def get_run_period(hour: int) -> str:
 
 
 def _escape_slack(text: str) -> str:
-    """Escape Slack mrkdwn special chars and collapse newlines to prevent mention injection."""
-    single_line = " ".join(text.splitlines()).strip()
-    return single_line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    """Escape Slack special characters to prevent mention/link injection in text fallbacks."""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _strip_markdown(text: str) -> str:
+    """Remove raw markdown characters (*, _, `) so Slack never renders stray asterisks."""
+    cleaned = _MARKDOWN_DECORATION_RE.sub("", text or "")
+    return " ".join(cleaned.split()).strip()
 
 
 def _clean_sender(sender: str) -> str:
     """Extract a concise display name from an email From header for mobile readability."""
-    raw = " ".join(sender.splitlines()).strip()
-    match = _EMAIL_ADDR_RE.match(raw)
-    if match:
-        name = match.group("name").strip().strip('"').strip("'")
-        addr = match.group("addr").strip()
-        return name if name else addr
-    return raw
+    raw = (sender or "").strip()
+    if not raw:
+        return "Unknown"
+    without_email = _EMAIL_ANGLE_RE.sub("", raw).strip().strip('"').strip("'")
+    if without_email:
+        return _strip_markdown(without_email)
+    return _strip_markdown(raw.strip("<>"))
 
 
-def _strip_mrkdwn_stars(text: str) -> str:
-    """Remove simple mrkdwn bold markers for plain_text header blocks."""
-    return text.replace("*", "")
+def _rt_text(text: str, *, bold: bool = False, italic: bool = False, code: bool = False) -> dict[str, Any]:
+    """Create a Slack rich_text text element (never empty)."""
+    safe_text = text if text else " "
+    elem: dict[str, Any] = {"type": "text", "text": safe_text}
+    style: dict[str, bool] = {}
+    if bold:
+        style["bold"] = True
+    if italic:
+        style["italic"] = True
+    if code:
+        style["code"] = True
+    if style:
+        elem["style"] = style
+    return elem
 
 
-def _format_card_item(item: ClassifiedEmail, *, index: int | None = None) -> str:
-    """Format an Actionable or Good Opportunity email as a scannable mobile card."""
-    prefix = f"*{index}.* " if index is not None else "• "
-    subject = _escape_slack(item.email.subject) or "(No subject)"
-    sender = _escape_slack(_clean_sender(item.email.sender))
-    meta_parts = []
-    if item.deadline:
-        meta_parts.append(f"`⏰ {_escape_slack(item.deadline)}`")
-    meta_parts.append(f"*{sender}*")
-    meta_parts.append(f"`[{item.email.account_label}]`")
-
-    lines = [
-        f"{prefix}*{subject}*",
-        " · ".join(meta_parts),
-    ]
-    summary = _escape_slack(item.summary)
-    if summary:
-        lines.append(summary)
-    if item.next_step:
-        lines.append(f"👉 *Next:* {_escape_slack(item.next_step)}")
-    return "\n".join(lines)
-
-
-def _format_compact_item(item: ClassifiedEmail) -> str:
-    """Format an Optional/FYI or Filtered email as a tight single-line bullet."""
-    sender = _escape_slack(_clean_sender(item.email.sender))
-    subject = _escape_slack(item.email.subject) or "(No subject)"
-    summary = _escape_slack(item.summary)
-    if summary and summary.lower() != subject.lower() and subject.lower() not in summary.lower():
-        return f"• *{sender}* `[{item.email.account_label}]` — *{subject}*: {summary}"
-    return f"• *{sender}* `[{item.email.account_label}]` — {subject}"
-
-
-def _section_block(text: str) -> dict[str, Any]:
-    return {"type": "section", "text": {"type": "mrkdwn", "text": text}}
-
-
-def _context_block(text: str) -> dict[str, Any]:
-    return {"type": "context", "elements": [{"type": "mrkdwn", "text": text}]}
+def _rich_text_block(elements: list[dict[str, Any]]) -> dict[str, Any]:
+    return {"type": "rich_text", "elements": elements}
 
 
 def _header_block(text: str) -> dict[str, Any]:
-    clean = _strip_mrkdwn_stars(text)[:150]
-    return {"type": "header", "text": {"type": "plain_text", "text": clean, "emoji": True}}
+    return {
+        "type": "header",
+        "text": {"type": "plain_text", "text": text[:150], "emoji": True},
+    }
+
+
+def _context_block(text: str) -> dict[str, Any]:
+    return {
+        "type": "context",
+        "elements": [{"type": "plain_text", "text": text[:2800], "emoji": True}],
+    }
 
 
 def _divider_block() -> dict[str, Any]:
     return {"type": "divider"}
 
 
-def _build_digest_units(
-    digest: TriageDigest,
-) -> list[tuple[str, list[dict[str, Any]], str | None]]:
-    """Build logical (text, blocks, attachment_color) units.
+def _format_card_item_text(item: ClassifiedEmail, index: int | None = None) -> str:
+    """Format an actionable/opportunity item as clean plain text (zero asterisks)."""
+    sender = _escape_slack(_clean_sender(item.email.sender))
+    subject = _escape_slack(_strip_markdown(item.email.subject))
+    account = _escape_slack(item.email.account_label)
+    summary = _escape_slack(_strip_markdown(item.summary))
+    next_step = _escape_slack(_strip_markdown(item.next_step))
+    deadline = _escape_slack(_strip_markdown(item.deadline)) if item.deadline else ""
 
-    Units with attachment_color=None render in top-level `blocks`.
-    Units with a hex color render inside colored Slack `attachments` cards.
-    """
-    actionable = sorted(
-        [i for i in digest.items if i.tag == ClassificationTag.ACTIONABLE],
-        key=lambda i: (i.priority_rank, i.email.received_at),
-    )
-    opportunities = sorted(
-        [i for i in digest.items if i.tag == ClassificationTag.GOOD_OPPORTUNITY],
-        key=lambda i: (i.priority_rank, i.email.received_at),
-    )
+    prefix = f"{index}. " if index is not None else ""
+    lines = [
+        f"{prefix}{subject}",
+        f"From: {sender}  |  {account}",
+    ]
+    if summary:
+        lines.append(summary)
+    if next_step:
+        lines.append(f"→ Next: {next_step}")
+    if deadline:
+        lines.append(f"⏰ Due: {deadline}")
+    return "\n".join(lines)
+
+
+def _format_card_item_blocks(item: ClassifiedEmail, index: int | None = None) -> list[dict[str, Any]]:
+    """Build native Slack rich_text elements for an actionable/opportunity item."""
+    sender = _clean_sender(item.email.sender)
+    subject = _strip_markdown(item.email.subject) or "(No Subject)"
+    account = item.email.account_label
+    summary = _strip_markdown(item.summary)
+    next_step = _strip_markdown(item.next_step)
+    deadline = _strip_markdown(item.deadline) if item.deadline else ""
+
+    prefix = f"{index}. " if index is not None else ""
+    section_elems: list[dict[str, Any]] = [
+        _rt_text(f"{prefix}{subject}", bold=True),
+        _rt_text(f"\n{sender}  •  {account}", italic=True),
+    ]
+    if summary:
+        section_elems.append(_rt_text(f"\n{summary}"))
+
+    rt_elements: list[dict[str, Any]] = [
+        {"type": "rich_text_section", "elements": section_elems}
+    ]
+
+    if next_step or deadline:
+        quote_elems: list[dict[str, Any]] = []
+        if next_step:
+            quote_elems.append(_rt_text("Next: ", bold=True))
+            quote_elems.append(_rt_text(next_step))
+        if deadline:
+            if quote_elems:
+                quote_elems.append(_rt_text("\n"))
+            quote_elems.append(_rt_text(f"Due: {deadline}", bold=True))
+        rt_elements.append({"type": "rich_text_quote", "elements": quote_elems})
+
+    return [_rich_text_block(rt_elements)]
+
+
+def _format_compact_item_text(item: ClassifiedEmail) -> str:
+    """Format an optional/FYI item as clean plain text (zero asterisks)."""
+    sender = _escape_slack(_clean_sender(item.email.sender))
+    account = _escape_slack(item.email.account_label)
+    summary = _escape_slack(_strip_markdown(item.summary))
+    return f"• {sender} ({account}) — {summary}"
+
+
+def _format_compact_item_section(item: ClassifiedEmail) -> dict[str, Any]:
+    """Build a rich_text_section list item for an optional/FYI item."""
+    sender = _clean_sender(item.email.sender)
+    account = item.email.account_label
+    summary = _strip_markdown(item.summary)
+    elems: list[dict[str, Any]] = [
+        _rt_text(sender, bold=True),
+        _rt_text(f" ({account})"),
+    ]
+    if summary:
+        elems.append(_rt_text(f" — {summary}"))
+    return {"type": "rich_text_section", "elements": elems}
+
+
+def _build_digest_units(digest: TriageDigest) -> list[tuple[str, list[dict[str, Any]], str | None]]:
+    """Build logical (plain_text, blocks, attachment_color) units for chunking."""
+    date_str = digest.run_at.strftime("%Y-%m-%d")
+    actionable = [i for i in digest.items if i.tag == ClassificationTag.ACTIONABLE]
+    opportunities = [i for i in digest.items if i.tag == ClassificationTag.GOOD_OPPORTUNITY]
     optional = [i for i in digest.items if i.tag == ClassificationTag.OPTIONAL_FYI]
 
-    date_str = digest.run_at.strftime("%Y-%m-%d")
-    title = digest.title_override or f"📬 *Inbox Digest — {date_str} ({digest.run_period} Run)*"
-    stats_line = (
-        f"🔴 *{len(actionable)}* Actionable  ·  "
-        f"✨ *{len(opportunities)}* Opportunities  ·  "
-        f"📌 *{len(optional)}* Optional  ·  "
-        f"🔇 *{digest.filtered_count}* Filtered"
+    header_title = f"📬 Inbox Digest — {date_str} ({digest.run_period} Run)"
+    counts_summary = (
+        f"🔴 {len(actionable)} Actionable   •   "
+        f"✨ {len(opportunities)} Opportunities   •   "
+        f"📌 {len(optional)} FYI   •   "
+        f"🔇 {digest.filtered_count} Filtered"
     )
     units: list[tuple[str, list[dict[str, Any]], str | None]] = [
         (
-            f"{title}\n{stats_line}",
-            [_header_block(title), _context_block(stats_line), _divider_block()],
+            f"{header_title}\n{counts_summary}",
+            [_header_block(header_title), _context_block(counts_summary), _divider_block()],
             None,
         )
     ]
 
     if digest.account_errors:
-        err_lines = [
-            f"⚠️ *Account Fetch Error (`[{acct}]`):* {_escape_slack(err)}"
-            for acct, err in digest.account_errors.items()
+        err_lines = ["⚠️ Account Errors:"]
+        err_rt: list[dict[str, Any]] = [
+            {"type": "rich_text_section", "elements": [_rt_text("⚠️ Account Errors", bold=True)]}
         ]
-        err_text = "\n".join(err_lines)
-        units.append((err_text, [_section_block(err_text), _divider_block()], None))
+        err_list_items: list[dict[str, Any]] = []
+        for acct, err in digest.account_errors.items():
+            safe_acct = _escape_slack(acct)
+            safe_err = _escape_slack(_strip_markdown(err))
+            err_lines.append(f"• Account Fetch Error ([{safe_acct}]): {safe_err}")
+            err_list_items.append(
+                {
+                    "type": "rich_text_section",
+                    "elements": [
+                        _rt_text(f"Account Fetch Error ([{acct}]): ", bold=True),
+                        _rt_text(_strip_markdown(err)),
+                    ],
+                }
+            )
+        err_rt.append({"type": "rich_text_list", "style": "bullet", "elements": err_list_items})
+        units.append(("\n".join(err_lines), [_rich_text_block(err_rt)], COLOR_ERROR))
 
     if not actionable and not opportunities and not optional and not digest.account_errors:
-        clear_text = f"✅ All clear! Filtered {digest.filtered_count} low-priority/noise emails."
-        units.append((clear_text, [_section_block(clear_text)], None))
+        clear_msg = f"✅ All clear — no actionable, opportunity, or FYI emails. Filtered {digest.filtered_count} low-priority/noise emails."
+        units.append(
+            (
+                clear_msg,
+                [_rich_text_block([{"type": "rich_text_section", "elements": [_rt_text(clear_msg)]}])],
+                None,
+            )
+        )
         return units
 
     if actionable:
-        heading = "*🔴 Actionable (Immediate)*"
-        units.append((heading, [_section_block(heading)], COLOR_ACTIONABLE))
+        heading = f"🔴 Actionable (Immediate) — {len(actionable)}"
+        units.append(
+            (
+                heading,
+                [_rich_text_block([{"type": "rich_text_section", "elements": [_rt_text(heading, bold=True)]}])],
+                None,
+            )
+        )
         for idx, item in enumerate(actionable, start=1):
-            card = _format_card_item(item, index=idx)
-            units.append((card, [_section_block(card)], COLOR_ACTIONABLE))
+            units.append(
+                (
+                    _format_card_item_text(item, index=idx),
+                    _format_card_item_blocks(item, index=idx),
+                    COLOR_ACTIONABLE,
+                )
+            )
 
     if opportunities:
-        heading = "*✨ Good Opportunities*"
-        units.append((heading, [_section_block(heading)], COLOR_OPPORTUNITY))
+        heading = f"✨ Good Opportunities — {len(opportunities)}"
+        units.append(
+            (
+                heading,
+                [_rich_text_block([{"type": "rich_text_section", "elements": [_rt_text(heading, bold=True)]}])],
+                None,
+            )
+        )
         for idx, item in enumerate(opportunities, start=1):
-            card = _format_card_item(item, index=idx)
-            units.append((card, [_section_block(card)], COLOR_OPPORTUNITY))
+            units.append(
+                (
+                    _format_card_item_text(item, index=idx),
+                    _format_card_item_blocks(item, index=idx),
+                    COLOR_OPPORTUNITY,
+                )
+            )
 
     if optional:
-        heading = f"*📌 Optional / FYI ({len(optional)})*"
-        units.append((heading, [_section_block(heading)], COLOR_OPTIONAL))
-        batch: list[str] = []
-        batch_len = 0
+        heading = f"📌 Optional / FYI — {len(optional)}"
+        opt_lines = [heading]
+        opt_list_items: list[dict[str, Any]] = []
         for item in optional:
-            line = _format_compact_item(item)
-            if batch and (len(batch) >= 8 or batch_len + len(line) + 1 > SLACK_SECTION_TEXT_LIMIT):
-                batch_text = "\n".join(batch)
-                units.append((batch_text, [_section_block(batch_text)], COLOR_OPTIONAL))
-                batch = [line]
-                batch_len = len(line)
-            else:
-                batch.append(line)
-                batch_len += len(line) + (1 if len(batch) > 1 else 0)
-        if batch:
-            batch_text = "\n".join(batch)
-            units.append((batch_text, [_section_block(batch_text)], COLOR_OPTIONAL))
+            opt_lines.append(_format_compact_item_text(item))
+            opt_list_items.append(_format_compact_item_section(item))
+        units.append(
+            (
+                heading,
+                [_rich_text_block([{"type": "rich_text_section", "elements": [_rt_text(heading, bold=True)]}])],
+                None,
+            )
+        )
+        units.append(
+            (
+                "\n".join(opt_lines[1:]),
+                [_rich_text_block([{"type": "rich_text_list", "style": "bullet", "elements": opt_list_items}])],
+                COLOR_OPTIONAL,
+            )
+        )
 
-    if digest.filtered_items:
-        heading = f"*🔇 Filtered / Low-Priority ({digest.filtered_count})*"
-        units.append((heading, [_section_block(heading)], COLOR_FILTERED))
-        batch = []
-        batch_len = 0
-        for item in digest.filtered_items:
-            line = _format_compact_item(item)
-            if batch and (len(batch) >= 10 or batch_len + len(line) + 1 > SLACK_SECTION_TEXT_LIMIT):
-                batch_text = "\n".join(batch)
-                units.append((batch_text, [_section_block(batch_text)], COLOR_FILTERED))
-                batch = [line]
-                batch_len = len(line)
-            else:
-                batch.append(line)
-                batch_len += len(line) + (1 if len(batch) > 1 else 0)
-        if batch:
-            batch_text = "\n".join(batch)
-            units.append((batch_text, [_section_block(batch_text)], COLOR_FILTERED))
-    else:
-        footer = f"_Filtered {digest.filtered_count} low-priority/noise emails._"
-        units.append((footer, [_context_block(footer)], None))
-
+    footer_msg = f"🔇 Filtered {digest.filtered_count} low-priority/noise emails."
+    units.append((footer_msg, [_context_block(footer_msg)], None))
     return units
 
 
-def _split_oversized_text(text: str, *, max_chars: int) -> list[str]:
-    if len(text) <= max_chars:
-        return [text]
-    parts: list[str] = []
-    current_lines: list[str] = []
-    current_len = 0
-    for line in text.splitlines():
-        line_len = len(line) + (1 if current_lines else 0)
-        if current_lines and current_len + line_len > max_chars:
-            parts.append("\n".join(current_lines))
-            current_lines = [line]
-            current_len = len(line)
-        else:
-            current_lines.append(line)
-            current_len += line_len
-    if current_lines:
-        parts.append("\n".join(current_lines))
-    return parts
+def _split_oversized_text(text: str, limit: int) -> list[str]:
+    """Split a single text block that exceeds limit along line or character boundaries."""
+    chunks: list[str] = []
+    remaining = text
+    while len(remaining) > limit:
+        split_at = remaining.rfind("\n", 0, limit)
+        if split_at <= 0:
+            split_at = limit
+        chunks.append(remaining[:split_at].rstrip())
+        remaining = remaining[split_at:].lstrip("\n")
+    if remaining:
+        chunks.append(remaining)
+    return chunks
 
 
 def _pack_payload(
-    texts: list[str],
-    items: list[tuple[list[dict[str, Any]], str | None]],
-    *,
-    part_label: str = "",
+    units: list[tuple[str, list[dict[str, Any]], str | None]],
+    part_banner: str | None = None,
 ) -> dict[str, Any]:
-    combined_text = "\n\n".join(texts)
-    if part_label:
-        combined_text = f"{combined_text}\n\n{part_label}"
-
-    top_blocks: list[dict[str, Any]] = []
+    """Assemble a Slack webhook payload with top-level blocks and colored attachments."""
+    blocks: list[dict[str, Any]] = []
     attachments: list[dict[str, Any]] = []
-    for blocks, color in items:
+    text_parts: list[str] = []
+
+    if part_banner:
+        blocks.append(_context_block(part_banner))
+        text_parts.append(part_banner)
+
+    for unit_text, unit_blocks, color in units:
+        text_parts.append(unit_text)
         if color is None:
-            top_blocks.extend(blocks)
+            blocks.extend(unit_blocks)
         else:
-            if attachments and attachments[-1]["color"] == color and len(attachments[-1]["blocks"]) + len(blocks) <= 45:
-                attachments[-1]["blocks"].extend(blocks)
+            if attachments and attachments[-1]["color"] == color:
+                attachments[-1]["blocks"].extend(unit_blocks)
             else:
-                attachments.append({"color": color, "blocks": list(blocks)})
+                attachments.append({"color": color, "blocks": list(unit_blocks)})
 
-    if part_label:
-        if attachments:
-            attachments.append({"color": COLOR_FILTERED, "blocks": [_context_block(part_label)]})
-        else:
-            top_blocks.append(_context_block(part_label))
-
-    payload: dict[str, Any] = {"text": combined_text}
-    if top_blocks:
-        payload["blocks"] = top_blocks
+    payload: dict[str, Any] = {
+        "text": "\n\n".join(part for part in text_parts if part),
+        "blocks": blocks,
+    }
     if attachments:
         payload["attachments"] = attachments
     return payload
 
 
+def _count_payload_blocks(units: list[tuple[str, list[dict[str, Any]], str | None]]) -> int:
+    return sum(len(b) for _, b, _ in units)
+
+
 def _chunk_units(
     units: list[tuple[str, list[dict[str, Any]], str | None]],
-    *,
-    max_chars: int,
-    max_blocks: int = SLACK_MAX_BLOCKS,
-) -> list[dict[str, Any]]:
-    """Pack logical units into Slack webhook payloads respecting char and block limits."""
-    expanded: list[tuple[str, list[dict[str, Any]], str | None]] = []
-    for text, blocks, color in units:
-        if len(text) > max_chars:
-            for sub_text in _split_oversized_text(text, max_chars=max_chars):
-                expanded.append((sub_text, [_section_block(sub_text)], color))
+    max_chars: int = SLACK_CHUNK_LIMIT,
+) -> list[list[tuple[str, list[dict[str, Any]], str | None]]]:
+    """Group units into message chunks respecting both character and block limits."""
+    safe_limit = max(max_chars - 60, 100)
+    normalized: list[tuple[str, list[dict[str, Any]], str | None]] = []
+    for unit_text, unit_blocks, color in units:
+        if len(unit_text) <= safe_limit:
+            normalized.append((unit_text, unit_blocks, color))
         else:
-            expanded.append((text, blocks, color))
+            for part in _split_oversized_text(unit_text, safe_limit):
+                normalized.append(
+                    (
+                        part,
+                        [_rich_text_block([{"type": "rich_text_section", "elements": [_rt_text(part)]}])],
+                        color,
+                    )
+                )
 
-    chunks: list[tuple[list[str], list[tuple[list[dict[str, Any]], str | None]]]] = []
-    cur_texts: list[str] = []
-    cur_items: list[tuple[list[dict[str, Any]], str | None]] = []
-    cur_len = 0
-    cur_block_count = 0
+    chunks: list[list[tuple[str, list[dict[str, Any]], str | None]]] = []
+    current: list[tuple[str, list[dict[str, Any]], str | None]] = []
+    current_len = 0
+    current_blocks = 0
 
-    for text, blocks, color in expanded:
-        sep_len = 2 if (cur_texts and text) else 0
-        would_exceed_chars = bool(cur_texts) and text and (cur_len + sep_len + len(text) > max_chars)
-        would_exceed_blocks = bool(cur_items) and (cur_block_count + len(blocks) > max_blocks)
-        if would_exceed_chars or would_exceed_blocks:
-            chunks.append((cur_texts, cur_items))
-            cur_texts = [text] if text else []
-            cur_items = [(blocks, color)]
-            cur_len = len(text)
-            cur_block_count = len(blocks)
+    for unit in normalized:
+        unit_len = len(unit[0])
+        unit_blk_count = len(unit[1])
+        sep = 2 if current else 0
+        if current and (
+            current_len + sep + unit_len > safe_limit
+            or current_blocks + unit_blk_count > SLACK_MAX_BLOCKS
+        ):
+            chunks.append(current)
+            current = [unit]
+            current_len = unit_len
+            current_blocks = unit_blk_count
         else:
-            if text:
-                cur_texts.append(text)
-                cur_len += sep_len + len(text)
-            cur_items.append((blocks, color))
-            cur_block_count += len(blocks)
+            current.append(unit)
+            current_len += sep + unit_len
+            current_blocks += unit_blk_count
 
-    if cur_texts or cur_items:
-        chunks.append((cur_texts, cur_items))
-
-    total = len(chunks)
-    return [
-        _pack_payload(
-            texts,
-            items,
-            part_label=f"_(Part {idx}/{total})_" if total > 1 else "",
-        )
-        for idx, (texts, items) in enumerate(chunks, start=1)
-    ]
+    if current:
+        chunks.append(current)
+    return chunks
 
 
 def format_digest_payloads(
-    digest: TriageDigest,
-    *,
-    max_chars: int = SLACK_CHUNK_LIMIT,
+    digest: TriageDigest, max_chars: int = SLACK_CHUNK_LIMIT
 ) -> list[dict[str, Any]]:
-    """Format a TriageDigest into one or more Slack Block Kit + attachment payloads."""
+    """Format a TriageDigest into Slack Block Kit payloads using native rich_text blocks."""
     units = _build_digest_units(digest)
-    return _chunk_units(units, max_chars=max_chars)
+    total_text = "\n\n".join(u[0] for u in units)
+    if len(total_text) <= max_chars and _count_payload_blocks(units) <= SLACK_MAX_BLOCKS:
+        return [_pack_payload(units)]
+
+    chunks = _chunk_units(units, max_chars=max_chars)
+    total = len(chunks)
+    if total == 1:
+        return [_pack_payload(chunks[0])]
+
+    date_str = digest.run_at.strftime("%Y-%m-%d")
+    payloads: list[dict[str, Any]] = []
+    for idx, chunk in enumerate(chunks, start=1):
+        banner = f"📬 Inbox Digest — {date_str} ({digest.run_period} Run) (Part {idx}/{total})"
+        payloads.append(_pack_payload(chunk, part_banner=banner))
+    return payloads
 
 
-def format_digest_messages(digest: TriageDigest, *, max_chars: int = SLACK_CHUNK_LIMIT) -> list[str]:
-    """Format a TriageDigest into one or more readable Slack mrkdwn text messages."""
-    return [payload["text"] for payload in format_digest_payloads(digest, max_chars=max_chars)]
+def format_digest_messages(digest: TriageDigest, max_chars: int = SLACK_CHUNK_LIMIT) -> list[str]:
+    """Format a TriageDigest into clean plain-text chunks (zero raw markdown asterisks)."""
+    return [p["text"] for p in format_digest_payloads(digest, max_chars=max_chars)]
 
 
 def post_to_slack(
-    webhook_url: str,
-    messages: list[str] | list[dict[str, Any]],
-    *,
-    timeout: int = 15,
+    webhook_url: str, messages: list[str] | list[dict[str, Any]], timeout: int = 15
 ) -> None:
-    """Post formatted digest chunks (text or Block Kit payloads) to a Slack Incoming Webhook."""
-    if not webhook_url:
-        raise ValueError("SLACK_WEBHOOK_URL is not configured.")
-
-    for item in messages:
-        body = {"text": item} if isinstance(item, str) else item
-        req = urllib.request.Request(
-            webhook_url,
-            data=json.dumps(body).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                if resp.status >= 400:
-                    raise RuntimeError(f"Slack webhook returned HTTP {resp.status}")
-        except urllib.error.URLError as exc:
-            raise RuntimeError(f"Failed to post to Slack webhook: {type(exc).__name__}") from exc
+    """Post one or more Slack payloads/messages sequentially to a Slack incoming webhook."""
+    for idx, msg in enumerate(messages, start=1):
+        payload = {"text": msg} if isinstance(msg, str) else msg
+        resp = requests.post(webhook_url, json=payload, timeout=timeout)
+        if resp.status_code >= 400:
+            raise RuntimeError(
+                f"Slack webhook failed on chunk {idx}/{len(messages)}: HTTP {resp.status_code} - {resp.text}"
+            )
+        logger.info("Posted Slack digest chunk %d/%d", idx, len(messages))
