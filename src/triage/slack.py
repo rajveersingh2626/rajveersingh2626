@@ -49,8 +49,9 @@ def format_digest_messages(digest: TriageDigest, *, max_chars: int = SLACK_CHUNK
     optional = [i for i in digest.items if i.tag == ClassificationTag.OPTIONAL_FYI]
 
     date_str = digest.run_at.strftime("%Y-%m-%d")
+    title = digest.title_override or f"📬 *Inbox Digest — {date_str} ({digest.run_period} Run)*"
     header = (
-        f"📬 *Inbox Digest — {date_str} ({digest.run_period} Run)*\n"
+        f"{title}\n"
         f"🔴 Actionable: *{len(actionable)}* | "
         f"✨ Opportunities: *{len(opportunities)}* | "
         f"📌 Optional: *{len(optional)}* | "
@@ -80,13 +81,18 @@ def format_digest_messages(digest: TriageDigest, *, max_chars: int = SLACK_CHUNK
 
     if optional:
         lines = ["*📌 Optional / FYI*"]
-        lines.extend(
-            f"• `[{item.email.account_label}]` {_escape_slack(item.email.sender)} — {_escape_slack(item.summary)}"
-            for item in optional
-        )
+        lines.extend(_format_actionable_or_opportunity(item) for item in optional)
         blocks.append("\n".join(lines))
 
-    blocks.append(f"_Filtered {digest.filtered_count} low-priority/noise emails._")
+    if digest.filtered_items:
+        lines = [f"*🔇 Filtered / Low-Priority ({digest.filtered_count})*"]
+        lines.extend(
+            f"• `[{item.email.account_label}]` {_escape_slack(item.email.sender)} — {_escape_slack(item.email.subject)}"
+            for item in digest.filtered_items
+        )
+        blocks.append("\n".join(lines))
+    else:
+        blocks.append(f"_Filtered {digest.filtered_count} low-priority/noise emails._")
 
     return _chunk_blocks(blocks, max_chars=max_chars)
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import email
 import imaplib
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from email.header import decode_header
 from email.message import Message
@@ -98,6 +99,7 @@ def fetch_account_messages(
     *,
     max_body_chars: int = 1500,
     timeout: int = DEFAULT_TIMEOUT_SECONDS,
+    search_text: str = "",
 ) -> AccountFetchResult:
     """Fetch messages from a single Gmail account in strictly read-only mode."""
     if not account.email or not account.app_password:
@@ -124,64 +126,73 @@ def fetch_account_messages(
         # (processed_messages deduplication prevents duplicate alerts).
         effective_since = since - timedelta(minutes=15)
         imap_since = (effective_since - timedelta(days=1)).strftime("%d-%b-%Y")
-        status, data = conn.uid("SEARCH", None, "SINCE", imap_since)
+        if search_text.strip():
+            safe_query = search_text.strip().replace('"', "")
+            status, data = conn.uid("SEARCH", None, "SINCE", imap_since, "TEXT", f'"{safe_query}"')
+        else:
+            status, data = conn.uid("SEARCH", None, "SINCE", imap_since)
         if status != "OK" or not data or not data[0]:
             return AccountFetchResult(account_label=account.label, messages=[])
 
         uids = data[0].split()
         messages: list[EmailMessage] = []
+        batch_size = 50
 
-        for uid in uids:
+        for idx in range(0, len(uids), batch_size):
+            batch = b",".join(uids[idx : idx + batch_size])
             # BODY.PEEK[] never marks messages as \Seen.
             fetch_status, msg_data = conn.uid(
-                "FETCH", uid, "(FLAGS X-GM-THRID INTERNALDATE BODY.PEEK[])"
+                "FETCH", batch, "(UID FLAGS X-GM-THRID INTERNALDATE BODY.PEEK[])"
             )
             if fetch_status != "OK" or not msg_data:
                 continue
 
-            raw_bytes: bytes | None = None
-            meta_chunks: list[bytes] = []
-            for item in msg_data:
-                if isinstance(item, tuple) and len(item) >= 2:
-                    meta_chunks.append(item[0])
-                    if raw_bytes is None:
-                        raw_bytes = item[1]
-                elif isinstance(item, bytes):
-                    meta_chunks.append(item)
-            if not raw_bytes:
-                continue
-            meta_bytes = b" ".join(meta_chunks)
+            # Group tuple + optional trailing bytes per fetched message.
+            i = 0
+            while i < len(msg_data):
+                item = msg_data[i]
+                if not (isinstance(item, tuple) and len(item) >= 2):
+                    i += 1
+                    continue
+                meta_chunks = [item[0]]
+                raw_bytes = item[1]
+                if i + 1 < len(msg_data) and isinstance(msg_data[i + 1], bytes):
+                    meta_chunks.append(msg_data[i + 1])
+                    i += 2
+                else:
+                    i += 1
 
-            parsed = email.message_from_bytes(raw_bytes)
-            internal_tuple = imaplib.Internaldate2tuple(meta_bytes)
-            if internal_tuple is not None:
-                received_at = datetime.fromtimestamp(
-                    email.utils.mktime_tz(internal_tuple + (0,)), tz=timezone.utc
+                meta_bytes = b" ".join(meta_chunks)
+                parsed = email.message_from_bytes(raw_bytes)
+                internal_tuple = imaplib.Internaldate2tuple(meta_bytes)
+                if internal_tuple is not None:
+                    received_at = datetime.fromtimestamp(
+                        time.mktime(internal_tuple), tz=timezone.utc
+                    )
+                else:
+                    received_at = _parse_received_at(parsed.get("Date"))
+
+                if received_at < effective_since:
+                    continue
+
+                message_id = (parsed.get("Message-ID") or f"uid-{idx}-{i}").strip()
+                thread_id = _extract_thread_id(meta_bytes, parsed, message_id)
+                flags_match = _FLAGS_RE.search(meta_bytes)
+                flags_raw = flags_match.group(1).decode("ascii", "ignore") if flags_match else ""
+                is_unread = "\\Seen" not in flags_raw
+
+                messages.append(
+                    EmailMessage(
+                        account_label=account.label,
+                        message_id=message_id,
+                        thread_id=thread_id,
+                        sender=_decode_mime_header(parsed.get("From")),
+                        subject=_decode_mime_header(parsed.get("Subject")) or "(no subject)",
+                        received_at=received_at,
+                        body_text=_extract_body(parsed, max_chars=max_body_chars),
+                        is_unread=is_unread,
+                    )
                 )
-            else:
-                received_at = _parse_received_at(parsed.get("Date"))
-
-            if received_at < effective_since:
-                continue
-
-            message_id = (parsed.get("Message-ID") or f"uid-{uid.decode('ascii', 'ignore')}").strip()
-            thread_id = _extract_thread_id(meta_bytes, parsed, message_id)
-            flags_match = _FLAGS_RE.search(meta_bytes)
-            flags_raw = flags_match.group(1).decode("ascii", "ignore") if flags_match else ""
-            is_unread = "\\Seen" not in flags_raw
-
-            messages.append(
-                EmailMessage(
-                    account_label=account.label,
-                    message_id=message_id,
-                    thread_id=thread_id,
-                    sender=_decode_mime_header(parsed.get("From")),
-                    subject=_decode_mime_header(parsed.get("Subject")) or "(no subject)",
-                    received_at=received_at,
-                    body_text=_extract_body(parsed, max_chars=max_body_chars),
-                    is_unread=is_unread,
-                )
-            )
 
         return AccountFetchResult(account_label=account.label, messages=messages)
 

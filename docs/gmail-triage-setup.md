@@ -32,7 +32,7 @@ Add these in **Settings → Secrets and variables → Actions → Secrets**:
 | :--- | :--- | :--- |
 | `GMAIL_ACCOUNT_1` | `jasraj2626@gmail.com` | First Gmail address |
 | `GMAIL_ACCOUNT_2` | `rajveer.marwah26@gmail.com` | Second Gmail address |
-| `GEMINI_MODEL` | `gemini-2.5-flash` | Gemini model ID |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Gemini model ID |
 | `TIMEZONE` | `Asia/Kolkata` | Schedule/display timezone |
 | `VIP_CRITERIA` | *(empty)* | Optional custom VIP/opportunity rules |
 | `LOOKBACK_HOURS` | `12` | First-run lookback window |

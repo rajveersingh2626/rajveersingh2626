@@ -76,3 +76,5 @@ class TriageDigest:
     items: list[ClassifiedEmail]
     account_errors: dict[str, str]
     filtered_count: int
+    filtered_items: list[ClassifiedEmail] = field(default_factory=list)
+    title_override: str = ""

@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -23,6 +23,21 @@ from .models import (
 )
 from .slack import format_digest_messages, get_run_period, post_to_slack
 from .state import TriageState
+
+
+def _load_dotenv_if_present(env_path: Path = Path(".env")) -> None:
+    """Load key=value pairs from local .env without overwriting existing env vars."""
+    if not env_path.is_file():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
 
 
 def _get_timezone(tz_name: str) -> ZoneInfo:
@@ -53,10 +68,12 @@ def _load_accounts_from_env() -> list[AccountConfig]:
     ]
 
 
-def _build_classifier(*, dry_run: bool) -> EmailClassifier:
+def _build_classifier(*, dry_run: bool, use_fixtures: bool = False) -> EmailClassifier:
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+    model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
     vip_criteria = os.environ.get("VIP_CRITERIA", "").strip()
+    if use_fixtures:
+        return HeuristicClassifier()
     if api_key:
         return GeminiClassifier(api_key=api_key, model=model, vip_criteria=vip_criteria)
     if dry_run:
@@ -68,22 +85,30 @@ def run_triage(
     *,
     dry_run: bool = False,
     state_path: Path | None = None,
+    since_days: int | None = None,
+    filter_keyword: str = "",
+    title_override: str = "",
+    save_state: bool = True,
+    use_fixtures: bool | None = None,
     fetch_results_override: list[AccountFetchResult] | None = None,
     classifier_override: EmailClassifier | None = None,
 ) -> TriageDigest:
     """Execute a full dual-Gmail triage run and optionally deliver to Slack."""
+    _load_dotenv_if_present()
     tz = _get_timezone(os.environ.get("TIMEZONE", "Asia/Kolkata"))
     now_utc = datetime.now(timezone.utc)
     now_local = now_utc.astimezone(tz)
     lookback_hours = int(os.environ.get("LOOKBACK_HOURS", "12"))
-    max_body_chars = int(os.environ.get("MAX_BODY_CHARS", "1500"))
+    max_body_chars = int(os.environ.get("MAX_BODY_CHARS", "3000"))
 
     resolved_state_path = state_path or Path(
         os.environ.get("TRIAGE_STATE_PATH", "state/triage_state.json")
     )
-    state = TriageState.load(resolved_state_path)
+    state = TriageState() if not save_state else TriageState.load(resolved_state_path)
 
-    if dry_run and fetch_results_override is None:
+    should_use_fixtures = dry_run if use_fixtures is None else use_fixtures
+
+    if should_use_fixtures and fetch_results_override is None:
         # Pre-seed duplicate fixture so --dry-run demonstrates deduplication without mutating live state.
         state.mark_processed(
             EmailMessage(
@@ -102,24 +127,36 @@ def run_triage(
         fetch_results = fetch_results_override
     else:
         accounts = _load_accounts_from_env()
+        explicit_since = (
+            now_utc - timedelta(days=since_days) if since_days is not None else None
+        )
         fetch_results = []
         for acct in accounts:
-            since = state.get_checkpoint(acct.label, fallback_hours=lookback_hours)
+            since = explicit_since or state.get_checkpoint(acct.label, fallback_hours=lookback_hours)
             if acct.uses_oauth:
                 fetch_results.append(
                     fetch_gmail_api_messages(acct, since=since, max_body_chars=max_body_chars)
                 )
             else:
                 fetch_results.append(
-                    fetch_account_messages(acct, since=since, max_body_chars=max_body_chars)
+                    fetch_account_messages(
+                        acct,
+                        since=since,
+                        max_body_chars=max_body_chars,
+                        search_text=filter_keyword,
+                    )
                 )
 
-    classifier = classifier_override or _build_classifier(dry_run=dry_run)
+    classifier = classifier_override or _build_classifier(
+        dry_run=dry_run, use_fixtures=should_use_fixtures
+    )
 
     account_errors: dict[str, str] = {}
     classified_items: list[ClassifiedEmail] = []
+    filtered_items: list[ClassifiedEmail] = []
     filtered_count = 0
     skipped_duplicates = 0
+    keyword_lower = filter_keyword.strip().lower()
 
     for result in fetch_results:
         if result.error:
@@ -129,18 +166,23 @@ def run_triage(
 
         new_count = 0
         for msg in result.messages:
-            if not state.should_process(msg):
+            if keyword_lower and keyword_lower not in f"{msg.sender}\n{msg.subject}\n{msg.body_text}".lower():
+                continue
+            if save_state and not state.should_process(msg):
                 skipped_duplicates += 1
                 continue
             classified = classifier.classify(msg)
-            state.mark_processed(msg)
+            if save_state:
+                state.mark_processed(msg)
             new_count += 1
             if classified.tag == ClassificationTag.IGNORE:
                 filtered_count += 1
+                filtered_items.append(classified)
             else:
                 classified_items.append(classified)
 
-        state.set_checkpoint(result.account_label, now_utc)
+        if save_state:
+            state.set_checkpoint(result.account_label, now_utc)
         # Zero-PII logging: counts only, never subjects/senders/bodies.
         print(
             f"[triage] account={result.account_label} status=ok "
@@ -153,6 +195,8 @@ def run_triage(
         items=classified_items,
         account_errors=account_errors,
         filtered_count=filtered_count,
+        filtered_items=filtered_items,
+        title_override=title_override,
     )
 
     slack_messages = format_digest_messages(digest)
@@ -170,7 +214,8 @@ def run_triage(
     else:
         webhook_url = os.environ.get("SLACK_WEBHOOK_URL", "").strip()
         post_to_slack(webhook_url, slack_messages)
-        state.save(resolved_state_path)
+        if save_state:
+            state.save(resolved_state_path)
 
     return digest
 
@@ -180,7 +225,35 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Run against sample fixtures (without modifying state or posting to Slack).",
+        help="Print formatted Slack digest without posting to Slack or saving state.",
+    )
+    parser.add_argument(
+        "--live-fetch",
+        action="store_true",
+        help="Fetch from real Gmail accounts even when --dry-run is set.",
+    )
+    parser.add_argument(
+        "--since-days",
+        type=int,
+        default=None,
+        help="Override lookback window in days (e.g. 14 for past 2 weeks + today).",
+    )
+    parser.add_argument(
+        "--filter-keyword",
+        type=str,
+        default="",
+        help="Optional case-insensitive keyword filter (e.g. Quotely).",
+    )
+    parser.add_argument(
+        "--title",
+        type=str,
+        default="",
+        help="Optional custom Slack digest header title.",
+    )
+    parser.add_argument(
+        "--no-save-state",
+        action="store_true",
+        help="Do not read/write deduplication state (useful for ad-hoc backfill digests).",
     )
     parser.add_argument(
         "--state-path",
@@ -190,5 +263,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    run_triage(dry_run=args.dry_run, state_path=args.state_path)
+    run_triage(
+        dry_run=args.dry_run,
+        state_path=args.state_path,
+        since_days=args.since_days,
+        filter_keyword=args.filter_keyword,
+        title_override=args.title,
+        save_state=not args.no_save_state,
+        use_fixtures=False if args.live_fetch else None,
+    )
     return 0

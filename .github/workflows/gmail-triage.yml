@@ -55,7 +55,7 @@ jobs:
           GMAIL_OAUTH_CLIENT_SECRET_2: ${{ secrets.GMAIL_OAUTH_CLIENT_SECRET_2 }}
           GMAIL_OAUTH_REFRESH_TOKEN_2: ${{ secrets.GMAIL_OAUTH_REFRESH_TOKEN_2 }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-2.5-flash' }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.5-flash-lite' }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           TIMEZONE: ${{ vars.TIMEZONE || 'Asia/Kolkata' }}
           VIP_CRITERIA: ${{ vars.VIP_CRITERIA || '' }}
